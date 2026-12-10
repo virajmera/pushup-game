@@ -93,28 +93,44 @@ function elbowAngle(lms) {
   return arms.reduce((a, b) => a + b, 0) / arms.length;
 }
 
-// Rep state machine: down below 100 degrees, back up above 150 degrees = one rep
-function trackRep(e) {
-  if (e === null) return;
+// Rep detection: smoothed elbow angle, with separate thresholds so noise doesn't count as a rep.
+// Going down below 120 degrees starts a rep; returning above 150 completes it.
+// A rep is 'deep' if the elbow reached below 100 degrees.
+let smoothElbow = null;
+
+function readyScreen() {
+  bird = { y: H / 2, vy: 0 };
+  pipes = [];
+  score = 0;
+  reps = 0;
+  phase = 'up';
+  minElbow = 180;
+  smoothElbow = null;
+  msg = 'Do one pushup to start';
+  state = 'ready';
+}
+
+// Returns 'deep' or 'shallow' when a rep completes, otherwise null
+function trackRep(raw) {
+  if (raw === null || state === 'over') return null;
+  smoothElbow = smoothElbow === null ? raw : smoothElbow * 0.6 + raw * 0.4;
+  const e = smoothElbow;
   lastDepth = e;
-  if (phase === 'up' && e < 100) {
+  if (phase === 'up' && e < 120) {
     phase = 'down';
     minElbow = e;
-  } else if (phase === 'down') {
+    return null;
+  }
+  if (phase === 'down') {
     minElbow = Math.min(minElbow, e);
     if (e > 150) {
       phase = 'up';
-      reps++;
-      if (minElbow < 95) {
-        flap(7.4);
-        msg = 'Great rep! Flap!';
-      } else {
-        flap(4.2);
-        msg = 'Go lower for a bigger flap';
-      }
+      const deep = minElbow < 100;
       minElbow = 180;
+      return deep ? 'deep' : 'shallow';
     }
   }
+  return null;
 }
 
 function update() {
@@ -210,11 +226,23 @@ function loop() {
   requestAnimationFrame(loop);
 }
 
-// Pose results: drive the bird only from pushups
+// Pose results: the first pushup starts the game; later pushups flap the bird
 function onResults(res) {
   lastLms = res.poseLandmarks || null;
   if (!lastLms) { lastDepth = null; return; }
-  if (state === 'playing') trackRep(elbowAngle(lastLms));
+  const rep = trackRep(elbowAngle(lastLms));
+  if (!rep) return;
+  const strength = rep === 'deep' ? 7.4 : 4.2;
+  if (state === 'ready') {
+    reset();
+    reps = 1;
+    flap(strength);
+    msg = rep === 'deep' ? 'Game on! Nice rep' : 'Game on! Go lower next time';
+  } else if (state === 'playing') {
+    reps++;
+    flap(strength);
+    msg = rep === 'deep' ? 'Great rep! Flap!' : 'Go lower for a bigger flap';
+  }
 }
 
 async function poseLoop() {
@@ -234,19 +262,19 @@ document.getElementById('start').onclick = async () => {
     video.srcObject = stream;
     await video.play();
     overlay.style.display = 'none';
-    reset();
+    readyScreen();
     poseLoop();
   } catch (e) {
     msgEl.textContent = 'Could not start the camera (' + e.message + '). Press Space to test the game.';
     overlay.style.display = 'none';
-    reset();
+    readyScreen();
   }
 };
 
 window.addEventListener('keydown', e => {
   if (e.code !== 'Space') return;
   e.preventDefault();
-  if (overlay.style.display !== 'none' && state === 'ready') { reset(); return; }
+  if (overlay.style.display !== 'none') return;
   if (state === 'over' || state === 'ready') { reset(); return; }
   reps++;
   flap(7.4);
