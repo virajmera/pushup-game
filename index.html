@@ -1,0 +1,266 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Pushup Flap</title>
+<style>
+  body{margin:0;background:#0b1020;color:#fff;font-family:system-ui,-apple-system,sans-serif;display:flex;flex-direction:column;align-items:center;min-height:100vh;justify-content:center}
+  #wrap{position:relative;width:min(96vw,960px);aspect-ratio:960/540;background:#000;border-radius:12px;overflow:hidden}
+  #wrap canvas,#wrap video{position:absolute;inset:0;width:100%;height:100%}
+  video{object-fit:cover;opacity:.3;transform:scaleX(-1)}
+  #overlay{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;background:rgba(11,16,32,.85);gap:10px;text-align:center;padding:20px;box-sizing:border-box}
+  #overlay h1{margin:0;font-size:40px}
+  #overlay p{margin:2px 0;max-width:620px;color:#cfd8ff;line-height:1.4}
+  button{font-size:20px;padding:12px 28px;border:0;border-radius:10px;background:#ffd23f;color:#111;cursor:pointer;font-weight:700;margin-top:8px}
+  #hint{margin-top:10px;color:#9fb0e0;font-size:14px;text-align:center;max-width:960px}
+</style>
+</head>
+<body>
+<div id="wrap">
+  <video id="v" playsinline muted></video>
+  <canvas id="c" width="960" height="540"></canvas>
+  <div id="overlay">
+    <h1>Pushup Flap</h1>
+    <p>Each full pushup makes your bird flap. Go deep for a strong flap, and keep the bird inside the pipe gaps.</p>
+    <p>Place your camera on the floor beside you so it sees your side profile, with shoulders, elbows and wrists in view.</p>
+    <button id="start">Start camera</button>
+    <p id="msg"></p>
+    <p style="font-size:14px">No camera? Press Space to flap and test the game.</p>
+  </div>
+</div>
+<div id="hint">Your camera feed stays on this computer. Click the game to restart after a crash.</div>
+
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/pose/pose.js" crossorigin="anonymous"></script>
+<script>
+const cv = document.getElementById('c'), ctx = cv.getContext('2d');
+const W = 960, H = 540, GROUND = 30;
+const video = document.getElementById('v');
+const overlay = document.getElementById('overlay');
+const msgEl = document.getElementById('msg');
+
+const GRAV = 0.42, PIPE_W = 70, GAP = 160, SPEED = 2.6, SPACING = 300, BIRD_X = 200, BIRD_R = 16;
+
+let state = 'ready';            // ready | playing | over
+let bird, pipes, score, reps, lastDepth = null, lastLms = null, flapFlash = 0;
+let msg = '', phase = 'up', minElbow = 180;
+let pose = null;
+
+function spawn() {
+  const x = pipes.length ? pipes[pipes.length - 1].x + SPACING : W + 100;
+  const top = 80 + Math.random() * (H - GROUND - GAP - 160);
+  pipes.push({ x, top, passed: false });
+}
+
+function reset() {
+  bird = { y: H / 2, vy: 0 };
+  pipes = [];
+  score = 0;
+  reps = 0;
+  phase = 'up';
+  minElbow = 180;
+  msg = 'Pushup to flap!';
+  for (let i = 0; i < 4; i++) spawn();
+  state = 'playing';
+}
+
+function crash() {
+  state = 'over';
+  msg = 'Crashed! Click or press Space to try again';
+}
+
+function flap(strength) {
+  if (state !== 'playing') return;
+  bird.vy = -strength;
+  flapFlash = 10;
+}
+
+// Angle at point b formed by a-b-c, in degrees
+function angle(a, b, c) {
+  const v1 = { x: a.x - b.x, y: a.y - b.y }, v2 = { x: c.x - b.x, y: c.y - b.y };
+  const d = v1.x * v2.x + v1.y * v2.y;
+  const m = Math.hypot(v1.x, v1.y) * Math.hypot(v2.x, v2.y) || 1;
+  return Math.acos(Math.min(1, Math.max(-1, d / m))) * 180 / Math.PI;
+}
+
+// Average elbow angle of whichever arms are visible (works from a side view)
+function elbowAngle(lms) {
+  const ok = i => lms[i] && lms[i].visibility > 0.5;
+  const arms = [];
+  if (ok(11) && ok(13) && ok(15)) arms.push(angle(lms[11], lms[13], lms[15]));
+  if (ok(12) && ok(14) && ok(16)) arms.push(angle(lms[12], lms[14], lms[16]));
+  if (!arms.length) return null;
+  return arms.reduce((a, b) => a + b, 0) / arms.length;
+}
+
+// Rep state machine: down below 100 degrees, back up above 150 degrees = one rep
+function trackRep(e) {
+  if (e === null) return;
+  lastDepth = e;
+  if (phase === 'up' && e < 100) {
+    phase = 'down';
+    minElbow = e;
+  } else if (phase === 'down') {
+    minElbow = Math.min(minElbow, e);
+    if (e > 150) {
+      phase = 'up';
+      reps++;
+      if (minElbow < 95) {
+        flap(7.4);
+        msg = 'Great rep! Flap!';
+      } else {
+        flap(4.2);
+        msg = 'Go lower for a bigger flap';
+      }
+      minElbow = 180;
+    }
+  }
+}
+
+function update() {
+  if (state !== 'playing') return;
+  bird.vy += GRAV;
+  bird.y += bird.vy;
+  if (bird.y - BIRD_R < 0) { bird.y = BIRD_R; bird.vy = 0; }
+  if (bird.y + BIRD_R > H - GROUND) crash();
+
+  for (const p of pipes) p.x -= SPEED;
+  if (pipes[0].x < -PIPE_W - 10) { pipes.shift(); spawn(); }
+
+  for (const p of pipes) {
+    if (!p.passed && p.x + PIPE_W < BIRD_X) { p.passed = true; score++; }
+    if (BIRD_X + BIRD_R > p.x && BIRD_X - BIRD_R < p.x + PIPE_W) {
+      if (bird.y - BIRD_R < p.top || bird.y + BIRD_R > p.top + GAP) crash();
+    }
+  }
+}
+
+function draw() {
+  ctx.clearRect(0, 0, W, H);
+  ctx.fillStyle = 'rgba(11,16,32,0.35)';
+  ctx.fillRect(0, 0, W, H);
+
+  // Ground
+  ctx.fillStyle = '#2e7d32';
+  ctx.fillRect(0, H - GROUND, W, GROUND);
+
+  // Pipes
+  for (const p of pipes) {
+    ctx.fillStyle = '#3cb371';
+    ctx.fillRect(p.x, 0, PIPE_W, p.top);
+    ctx.fillRect(p.x, p.top + GAP, PIPE_W, H - GROUND - (p.top + GAP));
+    ctx.fillStyle = '#276749';
+    ctx.fillRect(p.x - 5, p.top - 20, PIPE_W + 10, 20);
+    ctx.fillRect(p.x - 5, p.top + GAP, PIPE_W + 10, 20);
+  }
+
+  // Bird
+  if (bird) {
+    if (flapFlash > 0) flapFlash--;
+    const wing = flapFlash > 0 ? -10 : 4;
+    ctx.save();
+    ctx.translate(BIRD_X, bird.y);
+    ctx.rotate(Math.max(-0.5, Math.min(1.2, bird.vy * 0.06)));
+    ctx.fillStyle = '#ffd23f';
+    ctx.beginPath(); ctx.arc(0, 0, BIRD_R, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = '#f29e1f';
+    ctx.beginPath(); ctx.ellipse(-4, wing, 9, 5, 0, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = '#fff';
+    ctx.beginPath(); ctx.arc(6, -5, 5, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = '#111';
+    ctx.beginPath(); ctx.arc(7, -5, 2.5, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = '#ff7043';
+    ctx.beginPath(); ctx.moveTo(14, -2); ctx.lineTo(23, 3); ctx.lineTo(14, 6); ctx.fill();
+    ctx.restore();
+  }
+
+  // HUD
+  ctx.fillStyle = '#fff';
+  ctx.textAlign = 'center';
+  ctx.font = 'bold 44px system-ui';
+  ctx.fillText(score, W / 2, 60);
+  ctx.font = 'bold 20px system-ui';
+  ctx.fillText(msg, W / 2, 100);
+  ctx.textAlign = 'left';
+  ctx.font = '18px system-ui';
+  ctx.fillText('Reps: ' + reps, 20, 30);
+
+  // Depth meter (180 deg = straight arms = 0%, 90 deg = bottom = 100%)
+  if (lastDepth !== null) {
+    const pct = Math.max(0, Math.min(1, (180 - lastDepth) / 90));
+    ctx.fillStyle = 'rgba(255,255,255,0.2)';
+    ctx.fillRect(W - 40, 60, 16, 200);
+    ctx.fillStyle = '#ffd23f';
+    ctx.fillRect(W - 40, 60 + 200 * (1 - pct), 16, 200 * pct);
+    ctx.fillStyle = '#fff';
+    ctx.font = '12px system-ui';
+    ctx.textAlign = 'right';
+    ctx.fillText('depth', W - 46, 275);
+  } else if (state === 'playing') {
+    ctx.fillStyle = '#ffb3b3';
+    ctx.font = '16px system-ui';
+    ctx.textAlign = 'right';
+    ctx.fillText('Body not detected', W - 20, 30);
+  }
+}
+
+function loop() {
+  update();
+  draw();
+  requestAnimationFrame(loop);
+}
+
+// Pose results: drive the bird only from pushups
+function onResults(res) {
+  lastLms = res.poseLandmarks || null;
+  if (!lastLms) { lastDepth = null; return; }
+  if (state === 'playing') trackRep(elbowAngle(lastLms));
+}
+
+async function poseLoop() {
+  if (pose && video.readyState >= 2) await pose.send({ image: video });
+  requestAnimationFrame(poseLoop);
+}
+
+document.getElementById('start').onclick = async () => {
+  msgEl.textContent = 'Loading pose model...';
+  try {
+    if (!pose) {
+      pose = new Pose({ locateFile: f => `https://cdn.jsdelivr.net/npm/@mediapipe/pose/${f}` });
+      pose.setOptions({ modelComplexity: 1, smoothLandmarks: true, minDetectionConfidence: 0.5, minTrackingConfidence: 0.5 });
+      pose.onResults(onResults);
+    }
+    const stream = await navigator.mediaDevices.getUserMedia({ video: { width: 960, height: 540, facingMode: 'user' } });
+    video.srcObject = stream;
+    await video.play();
+    overlay.style.display = 'none';
+    reset();
+    poseLoop();
+  } catch (e) {
+    msgEl.textContent = 'Could not start the camera (' + e.message + '). Press Space to test the game.';
+    overlay.style.display = 'none';
+    reset();
+  }
+};
+
+window.addEventListener('keydown', e => {
+  if (e.code !== 'Space') return;
+  e.preventDefault();
+  if (overlay.style.display !== 'none' && state === 'ready') { reset(); return; }
+  if (state === 'over' || state === 'ready') { reset(); return; }
+  reps++;
+  flap(7.4);
+  msg = 'Test flap!';
+});
+
+cv.addEventListener('click', () => { if (state === 'over') reset(); });
+
+reset();
+state = 'ready';
+bird = { y: H / 2, vy: 0 };
+pipes = [];
+msg = 'Press Start';
+loop();
+</script>
+</body>
+</html>
